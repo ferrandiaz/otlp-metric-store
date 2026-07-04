@@ -1,0 +1,38 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.2
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: otlp
+      CLICKHOUSE_DB: default
+    ports:
+      - "9000:9000" # native protocol
+      - "8123:8123" # http interface
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "default", "--password", "otlp", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+
+  otlp-metric-store:
+    build: .
+    ports:
+      - "4317:4317"
+    environment:
+      LISTEN_ADDR: 0.0.0.0:4317
+      CLICKHOUSE_ADDR: clickhouse:9000
+      CLICKHOUSE_DATABASE: default
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: otlp
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
+volumes:
+  clickhouse-data:
