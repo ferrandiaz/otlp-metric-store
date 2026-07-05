@@ -6,9 +6,10 @@
 // stream is identified by the originating resource, the instrumentation
 // scope (name, version, attributes), the metric name, unit and data point
 // type — including a Sum's aggregation temporality and monotonicity — and
-// the data point attributes. Description is display metadata and is
-// deliberately excluded. Service name is not a separate input: it is one
-// of the resource attributes.
+// the data point attributes. Resource/scope schema URLs are included so
+// semantic-convention upgrades do not share one metadata row. Description
+// is display metadata and is deliberately excluded. Service name is not a
+// separate input: it is one of the resource attributes.
 //
 // Attribute values are hashed with their OTLP types via a type-tagged
 // binary encoding, so integer 1, string "1" and true/"true" produce
@@ -43,9 +44,11 @@ type Identity struct {
 	IsMonotonic            bool
 
 	ResourceAttributes []*commonpb.KeyValue
+	ResourceSchemaURL  string
 	ScopeName          string
 	ScopeVersion       string
 	ScopeAttributes    []*commonpb.KeyValue
+	ScopeSchemaURL     string
 	Attributes         []*commonpb.KeyValue
 }
 
@@ -60,9 +63,11 @@ func Hash(id Identity) uint64 {
 	writeInt32(d, id.AggregationTemporality)
 	writeBool(d, id.IsMonotonic)
 	writeAttributes(d, id.ResourceAttributes)
+	writeString(d, id.ResourceSchemaURL)
 	writeString(d, id.ScopeName)
 	writeString(d, id.ScopeVersion)
 	writeAttributes(d, id.ScopeAttributes)
+	writeString(d, id.ScopeSchemaURL)
 	writeAttributes(d, id.Attributes)
 	return d.Sum64()
 }
@@ -148,6 +153,9 @@ func writeAttributes(d *xxhash.Digest, kvs []*commonpb.KeyValue) {
 func canonicalFloatBits(f float64) uint64 {
 	if math.IsNaN(f) {
 		return 0x7FF8000000000000
+	}
+	if f == 0 {
+		return 0
 	}
 	return math.Float64bits(f)
 }

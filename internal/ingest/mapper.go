@@ -45,6 +45,16 @@ type RejectionStats struct {
 	// OutsideTimeWindow counts points whose timestamp deviated more than
 	// the configured leeway from the server clock.
 	OutsideTimeWindow int64
+	// InvalidTimestamp counts points whose Unix-nanosecond timestamps do
+	// not fit in Go/ClickHouse DateTime64 conversion.
+	InvalidTimestamp int64
+	// NoRecordedValue counts numeric points that intentionally carry no
+	// value. They are not stored as zero because that would fabricate a
+	// measurement.
+	NoRecordedValue int64
+	// UnsafeInteger counts int64 numeric points that cannot be represented
+	// exactly in the current Float64 value column.
+	UnsafeInteger int64
 	// UnsupportedType counts points of metric types this store does not
 	// persist yet, keyed by type name.
 	UnsupportedType map[string]int64
@@ -62,7 +72,7 @@ func (r *RejectionStats) addUnsupported(metricType string, n int) {
 
 // Total returns the number of rejected data points across all reasons.
 func (r RejectionStats) Total() int64 {
-	total := r.OutsideTimeWindow
+	total := r.OutsideTimeWindow + r.InvalidTimestamp + r.NoRecordedValue + r.UnsafeInteger
 	for _, n := range r.UnsupportedType {
 		total += n
 	}
@@ -78,6 +88,15 @@ func (r RejectionStats) Message() string {
 	var parts []string
 	if r.OutsideTimeWindow > 0 {
 		parts = append(parts, fmt.Sprintf("%d data point(s) outside the timestamp leeway window", r.OutsideTimeWindow))
+	}
+	if r.InvalidTimestamp > 0 {
+		parts = append(parts, fmt.Sprintf("%d data point(s) with invalid timestamps", r.InvalidTimestamp))
+	}
+	if r.NoRecordedValue > 0 {
+		parts = append(parts, fmt.Sprintf("%d data point(s) with no recorded value", r.NoRecordedValue))
+	}
+	if r.UnsafeInteger > 0 {
+		parts = append(parts, fmt.Sprintf("%d integer data point(s) outside the exact Float64 range", r.UnsafeInteger))
 	}
 	types := make([]string, 0, len(r.UnsupportedType))
 	for t := range r.UnsupportedType {
@@ -137,22 +156,34 @@ func mapResourceMetrics(resourceMetrics []*metricspb.ResourceMetrics, timestampL
 				case *metricspb.Metric_Gauge:
 					sc.metricType = storage.MetricTypeGauge
 					for _, dp := range data.Gauge.GetDataPoints() {
+						if !validUnixNano(dp.GetTimeUnixNano()) || !validStartUnixNano(dp.GetStartTimeUnixNano()) {
+							b.Rejected.InvalidTimestamp++
+							continue
+						}
 						if !inWindow(dp.GetTimeUnixNano()) {
 							b.Rejected.OutsideTimeWindow++
 							continue
 						}
-						mapDataPoint(&b.GaugePoints, meta, sc, dp)
+						if !mapDataPoint(&b.GaugePoints, meta, sc, dp, &b.Rejected) {
+							continue
+						}
 					}
 				case *metricspb.Metric_Sum:
 					sc.metricType = storage.MetricTypeSum
 					sc.sumAggregationTemporality = int32(data.Sum.GetAggregationTemporality())
 					sc.sumIsMonotonic = data.Sum.GetIsMonotonic()
 					for _, dp := range data.Sum.GetDataPoints() {
+						if !validUnixNano(dp.GetTimeUnixNano()) || !validStartUnixNano(dp.GetStartTimeUnixNano()) {
+							b.Rejected.InvalidTimestamp++
+							continue
+						}
 						if !inWindow(dp.GetTimeUnixNano()) {
 							b.Rejected.OutsideTimeWindow++
 							continue
 						}
-						mapDataPoint(&b.SumPoints, meta, sc, dp)
+						if !mapDataPoint(&b.SumPoints, meta, sc, dp, &b.Rejected) {
+							continue
+						}
 					}
 				case *metricspb.Metric_Histogram:
 					b.Rejected.addUnsupported("histogram", len(data.Histogram.GetDataPoints()))
@@ -206,7 +237,12 @@ type metaKey struct {
 
 // mapDataPoint appends a point row and upserts the series' metadata row
 // for the point's UTC day.
-func mapDataPoint(points *[]storage.NumberPointRow, meta map[metaKey]*storage.MetadataRow, sc seriesContext, dp *metricspb.NumberDataPoint) {
+func mapDataPoint(points *[]storage.NumberPointRow, meta map[metaKey]*storage.MetadataRow, sc seriesContext, dp *metricspb.NumberDataPoint, rejected *RejectionStats) bool {
+	value, ok := numberDataPointValue(dp, rejected)
+	if !ok {
+		return false
+	}
+
 	hash := serieshash.Hash(serieshash.Identity{
 		MetricName:             sc.metric.GetName(),
 		MetricType:             string(sc.metricType),
@@ -214,9 +250,11 @@ func mapDataPoint(points *[]storage.NumberPointRow, meta map[metaKey]*storage.Me
 		AggregationTemporality: sc.sumAggregationTemporality,
 		IsMonotonic:            sc.sumIsMonotonic,
 		ResourceAttributes:     sc.resAttrs,
+		ResourceSchemaURL:      sc.resSchemaUrl,
 		ScopeName:              sc.scope.GetName(),
 		ScopeVersion:           sc.scope.GetVersion(),
 		ScopeAttributes:        sc.scope.GetAttributes(),
+		ScopeSchemaURL:         sc.scopeSchemaUrl,
 		Attributes:             dp.GetAttributes(),
 	})
 
@@ -225,7 +263,7 @@ func mapDataPoint(points *[]storage.NumberPointRow, meta map[metaKey]*storage.Me
 		MetricHash:    hash,
 		StartTimeUnix: nanosToTime(dp.GetStartTimeUnixNano()),
 		TimeUnix:      timeUnix,
-		Value:         numberDataPointValue(dp),
+		Value:         value,
 		Flags:         dp.GetFlags(),
 	})
 
@@ -238,7 +276,7 @@ func mapDataPoint(points *[]storage.NumberPointRow, meta map[metaKey]*storage.Me
 		if timeUnix.After(row.LastSeen) {
 			row.LastSeen = timeUnix
 		}
-		return
+		return true
 	}
 	meta[key] = &storage.MetadataRow{
 		MetricHash:                hash,
@@ -260,6 +298,7 @@ func mapDataPoint(points *[]storage.NumberPointRow, meta map[metaKey]*storage.Me
 		SumAggregationTemporality: sc.sumAggregationTemporality,
 		SumIsMonotonic:            sc.sumIsMonotonic,
 	}
+	return true
 }
 
 // serviceName extracts the service.name from resource attributes, returning "" if not found.
@@ -280,14 +319,31 @@ func nanosToTime(nanos uint64) time.Time {
 	return time.Unix(0, int64(nanos))
 }
 
+func validUnixNano(nanos uint64) bool {
+	return nanos <= maxUnixNano
+}
+
+func validStartUnixNano(nanos uint64) bool {
+	return nanos == 0 || validUnixNano(nanos)
+}
+
 // numberDataPointValue extracts the float64 value from a NumberDataPoint.
-func numberDataPointValue(dp *metricspb.NumberDataPoint) float64 {
+func numberDataPointValue(dp *metricspb.NumberDataPoint, rejected *RejectionStats) (float64, bool) {
 	switch v := dp.GetValue().(type) {
 	case *metricspb.NumberDataPoint_AsDouble:
-		return v.AsDouble
+		return v.AsDouble, true
 	case *metricspb.NumberDataPoint_AsInt:
-		return float64(v.AsInt)
+		if v.AsInt < -maxExactFloat64Int || v.AsInt > maxExactFloat64Int {
+			rejected.UnsafeInteger++
+			return 0, false
+		}
+		return float64(v.AsInt), true
 	default:
-		return 0
+		rejected.NoRecordedValue++
+		return 0, false
 	}
 }
+
+const maxExactFloat64Int int64 = 1 << 53
+
+const maxUnixNano uint64 = 1<<63 - 1

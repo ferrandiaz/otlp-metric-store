@@ -99,8 +99,10 @@ func TestHashChangesWhenAnyIdentityFieldChanges(t *testing.T) {
 		"Unit":                    func(id *Identity) { id.Unit = "s" },
 		"AggregationTemporality":  func(id *Identity) { id.AggregationTemporality = 2 },
 		"IsMonotonic":             func(id *Identity) { id.IsMonotonic = true },
+		"ResourceSchemaURL":       func(id *Identity) { id.ResourceSchemaURL = "https://opentelemetry.io/schemas/1.24.0" },
 		"ScopeName":               func(id *Identity) { id.ScopeName = "other-scope" },
 		"ScopeVersion":            func(id *Identity) { id.ScopeVersion = "0.50.0" },
+		"ScopeSchemaURL":          func(id *Identity) { id.ScopeSchemaURL = "https://opentelemetry.io/schemas/1.25.0" },
 		"ResourceAttributesValue": func(id *Identity) { id.ResourceAttributes[1] = strKV("deployment.env", "staging") },
 		"ResourceAttributesKey":   func(id *Identity) { id.ResourceAttributes = append(id.ResourceAttributes, strKV("extra", "x")) },
 		"ScopeAttributesValue":    func(id *Identity) { id.ScopeAttributes[0] = strKV("scope.kind", "grpc") },
@@ -232,6 +234,14 @@ func TestHashCanonicalizesNaN(t *testing.T) {
 	c := Identity{Attributes: []*commonpb.KeyValue{kv("k", doubleVal(0))}}
 	if Hash(a) == Hash(c) {
 		t.Fatal("NaN must not collide with zero")
+	}
+}
+
+func TestHashCanonicalizesSignedZero(t *testing.T) {
+	a := Identity{Attributes: []*commonpb.KeyValue{kv("k", doubleVal(0))}}
+	b := Identity{Attributes: []*commonpb.KeyValue{kv("k", doubleVal(math.Copysign(0, -1)))}}
+	if Hash(a) != Hash(b) {
+		t.Fatal("+0.0 and -0.0 should hash identically")
 	}
 }
 

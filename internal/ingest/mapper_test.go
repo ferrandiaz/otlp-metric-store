@@ -24,6 +24,14 @@ func gaugePoint(attrs []*commonpb.KeyValue, timeNano uint64, value float64) *met
 	}
 }
 
+func intGaugePoint(attrs []*commonpb.KeyValue, timeNano uint64, value int64) *metricspb.NumberDataPoint {
+	return &metricspb.NumberDataPoint{
+		Attributes:   attrs,
+		TimeUnixNano: timeNano,
+		Value:        &metricspb.NumberDataPoint_AsInt{AsInt: value},
+	}
+}
+
 func testResourceMetrics(metrics []*metricspb.Metric) []*metricspb.ResourceMetrics {
 	return []*metricspb.ResourceMetrics{
 		{
@@ -285,6 +293,48 @@ func TestMapResourceMetrics_AttributeValueTypesAreIdentity(t *testing.T) {
 	}
 }
 
+func TestMapResourceMetrics_SchemaURLsAreIdentity(t *testing.T) {
+	now := uint64(time.Now().UnixNano())
+	metric := gaugeMetric("schema.gauge", gaugePoint(nil, now, 1.0))
+	rms := []*metricspb.ResourceMetrics{
+		{
+			SchemaUrl: "https://opentelemetry.io/schemas/1.24.0",
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{
+				strAttr("service.name", "test-service"),
+			}},
+			ScopeMetrics: []*metricspb.ScopeMetrics{
+				{
+					SchemaUrl: "https://opentelemetry.io/schemas/1.24.0",
+					Scope:     &commonpb.InstrumentationScope{Name: "test-scope", Version: "1.0.0"},
+					Metrics:   []*metricspb.Metric{metric},
+				},
+			},
+		},
+		{
+			SchemaUrl: "https://opentelemetry.io/schemas/1.25.0",
+			Resource: &resourcepb.Resource{Attributes: []*commonpb.KeyValue{
+				strAttr("service.name", "test-service"),
+			}},
+			ScopeMetrics: []*metricspb.ScopeMetrics{
+				{
+					SchemaUrl: "https://opentelemetry.io/schemas/1.25.0",
+					Scope:     &commonpb.InstrumentationScope{Name: "test-scope", Version: "1.0.0"},
+					Metrics:   []*metricspb.Metric{metric},
+				},
+			},
+		},
+	}
+
+	batch := mapResourceMetrics(rms, 0)
+
+	if len(batch.Metadata) != 2 {
+		t.Fatalf("expected schema URL change to produce 2 series, got %d", len(batch.Metadata))
+	}
+	if batch.Metadata[0].MetricHash == batch.Metadata[1].MetricHash {
+		t.Fatal("schema URL changes must not share a series hash")
+	}
+}
+
 func TestMapResourceMetrics_SumCarriesTemporalityAndMonotonicity(t *testing.T) {
 	now := uint64(time.Now().UnixNano())
 	rms := testResourceMetrics([]*metricspb.Metric{
@@ -332,5 +382,33 @@ func TestMapResourceMetrics_UnsupportedTypesAreSkipped(t *testing.T) {
 
 	if len(batch.Metadata) != 0 || len(batch.GaugePoints) != 0 || len(batch.SumPoints) != 0 {
 		t.Errorf("expected empty batch for unsupported metric type, got %+v", batch)
+	}
+}
+
+func TestMapResourceMetrics_RejectsInvalidNumericPoints(t *testing.T) {
+	now := uint64(time.Now().UnixNano())
+	noRecordedValue := &metricspb.NumberDataPoint{TimeUnixNano: now}
+	invalidTimestamp := gaugePoint(nil, maxUnixNano+1, 1.0)
+	unsafeInt := intGaugePoint(nil, now, maxExactFloat64Int+1)
+	validInt := intGaugePoint(nil, now, maxExactFloat64Int)
+
+	batch := mapResourceMetrics(testResourceMetrics([]*metricspb.Metric{
+		gaugeMetric("numeric.gauge", noRecordedValue, invalidTimestamp, unsafeInt, validInt),
+	}), 0)
+
+	if len(batch.GaugePoints) != 1 {
+		t.Fatalf("expected only the exactly representable int point to be stored, got %d", len(batch.GaugePoints))
+	}
+	if batch.GaugePoints[0].Value != float64(maxExactFloat64Int) {
+		t.Errorf("expected stored value %f, got %f", float64(maxExactFloat64Int), batch.GaugePoints[0].Value)
+	}
+	if batch.Rejected.NoRecordedValue != 1 {
+		t.Errorf("expected 1 no-recorded-value rejection, got %d", batch.Rejected.NoRecordedValue)
+	}
+	if batch.Rejected.InvalidTimestamp != 1 {
+		t.Errorf("expected 1 invalid-timestamp rejection, got %d", batch.Rejected.InvalidTimestamp)
+	}
+	if batch.Rejected.UnsafeInteger != 1 {
+		t.Errorf("expected 1 unsafe-integer rejection, got %d", batch.Rejected.UnsafeInteger)
 	}
 }
