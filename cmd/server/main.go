@@ -20,7 +20,9 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/ferran/otlp-metric-store/internal/ingest"
 	"github.com/ferran/otlp-metric-store/internal/otelsetup"
@@ -36,7 +38,9 @@ var (
 	clickhouseDatabase    = flag.String("clickhouseDatabase", envOr("CLICKHOUSE_DATABASE", "default"), "ClickHouse database")
 	clickhouseUser        = flag.String("clickhouseUser", envOr("CLICKHOUSE_USER", "default"), "ClickHouse user")
 	clickhousePassword    = flag.String("clickhousePassword", envOr("CLICKHOUSE_PASSWORD", ""), "ClickHouse password")
-	timestampLeeway       = flag.Duration("timestampLeeway", 10*time.Minute, "Reject data points whose timestamp deviates more than this from server time (0 disables)")
+	timestampLeeway       = flag.Duration("timestampLeeway", 0, "Reject data points whose timestamp deviates more than this from server time (0 disables)")
+	maxInflightRequests   = flag.Int("maxInflightRequests", 256, "The maximum concurrent unary export requests across the server")
+	shutdownTimeout       = flag.Duration("shutdownTimeout", 30*time.Second, "Maximum time to wait for graceful gRPC shutdown before forcing stop")
 )
 
 func envOr(key, fallback string) string {
@@ -57,7 +61,6 @@ func run() (err error) {
 
 	logger := otelslog.NewLogger(name)
 	slog.SetDefault(logger)
-	logger.Info("Starting otlp-metric-store")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -71,6 +74,7 @@ func run() (err error) {
 	defer func() {
 		err = errors.Join(err, otelShutdown(context.Background()))
 	}()
+	slog.Info("Starting otlp-metric-store")
 
 	store, err := connectClickHouse(ctx)
 	if err != nil {
@@ -98,18 +102,63 @@ func run() (err error) {
 	grpcServer := grpc.NewServer(
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.MaxRecvMsgSize(*maxReceiveMessageSize),
+		grpc.UnaryInterceptor(limitUnaryConcurrency(*maxInflightRequests)),
 		grpc.Creds(insecure.NewCredentials()),
 	)
 	colmetricspb.RegisterMetricsServiceServer(grpcServer, svc)
 
 	go func() {
 		<-ctx.Done()
+		stop()
 		slog.Info("Shutting down gRPC server")
-		grpcServer.GracefulStop()
+		gracefulStopWithDeadline(grpcServer, *shutdownTimeout)
 	}()
 
 	slog.Info("Starting gRPC server")
-	return grpcServer.Serve(listener)
+	if err := grpcServer.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		return err
+	}
+	return nil
+}
+
+func gracefulStopWithDeadline(server *grpc.Server, timeout time.Duration) {
+	stopped := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(stopped)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-stopped:
+	case <-timer.C:
+		slog.Warn("Graceful shutdown deadline exceeded, forcing gRPC stop",
+			slog.Duration("timeout", timeout))
+		server.Stop()
+		<-stopped
+	}
+}
+
+func limitUnaryConcurrency(max int) grpc.UnaryServerInterceptor {
+	if max <= 0 {
+		return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			return handler(ctx, req)
+		}
+	}
+	sem := make(chan struct{}, max)
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			return handler(ctx, req)
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		default:
+			return nil, status.Error(codes.ResourceExhausted, "too many concurrent export requests")
+		}
+	}
 }
 
 // connectClickHouse retries the initial connection so the server tolerates

@@ -4,7 +4,7 @@
 //
 //   - per service: cpu.utilization gauges (one series per core),
 //     a memory.usage gauge, http.requests.total cumulative monotonic sums
-//     (one series per method/status pair) and a queue.depth delta
+//     (one series per method/status pair) and a queue.depth.changes delta
 //     non-monotonic sum
 //   - string, int and bool attribute values
 //   - float and int data point values
@@ -96,6 +96,12 @@ func main() {
 	scrapeTime := func(i int) uint64 {
 		return uint64(now.Add(-time.Duration(*points-1-i) * *interval).UnixNano())
 	}
+	deltaStartTime := func(i int) uint64 {
+		if i == 0 {
+			return startNano
+		}
+		return scrapeTime(i - 1)
+	}
 
 	var resourceMetrics []*metricspb.ResourceMetrics
 	totalPoints := 0
@@ -164,7 +170,7 @@ func main() {
 		for i := 0; i < *points; i++ {
 			queuePoints = append(queuePoints, intPoint(
 				[]*commonpb.KeyValue{strAttr("queue", "orders")},
-				startNano, scrapeTime(i), rand.Int63n(41)-20))
+				deltaStartTime(i), scrapeTime(i), rand.Int63n(41)-20))
 			totalPoints++
 		}
 		metrics = append(metrics, &metricspb.Metric{
