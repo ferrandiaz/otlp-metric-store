@@ -24,6 +24,9 @@ surviving points. The deep schema notes, series-hash contract, reference
 queries, dictionary-enrichment guidance, and ingestion caveats live in
 [docs/clickhouse-design.md](docs/clickhouse-design.md).
 
+I used AI assistance during development and documented that transparently
+in [docs/ai-usage.md](docs/ai-usage.md).
+
 ## Layout
 
 ```
@@ -57,11 +60,13 @@ OTLP exporter or collector can point at it.
 
 Configuration is via flags or env vars: `LISTEN_ADDR`, `CLICKHOUSE_ADDR`,
 `CLICKHOUSE_DATABASE`, `CLICKHOUSE_USER`, `CLICKHOUSE_PASSWORD`.
+Additional flags control receive size, timestamp leeway, concurrent
+request limit, and shutdown timeout.
 
 ## Tests
 
 ```shell
-make test              # unit tests
+make test              # unit tests with -race
 make test-integration  # testcontainers-based, needs Docker
 make test-all
 ```
@@ -77,12 +82,15 @@ runs are isolated, fast, and leave nothing behind.
 - Metadata is written with every request and collapsed by
   `AggregatingMergeTree`; this keeps `LastSeen` fresh but adds write
   amplification at high cardinality.
-- Data points with timestamps further than `-timestampLeeway` (default 10m)
-  from server time, and data points of unsupported metric types, are
-  rejected and reported in the OTLP `PartialSuccess` response, logged, and
-  counted in the `otlp_metric_store.datapoints.dropped` metric.
+- Invalid numeric points, data points of unsupported metric types, and
+  data points outside `-timestampLeeway` when that optional guard is
+  enabled are rejected and reported in the OTLP `PartialSuccess` response,
+  logged, and counted in the `otlp_metric_store.datapoints.dropped`
+  metric. The default `-timestampLeeway=0` accepts collector replay and
+  backfill.
 - Storage failures return gRPC `Unavailable` so OTLP clients retry;
   retried requests can duplicate value-table points (at-least-once).
+- ClickHouse write failures are logged and counted.
 
 See [docs/clickhouse-design.md](docs/clickhouse-design.md) for the full
 ClickHouse behaviour notes.
@@ -93,7 +101,5 @@ Gauge and sum are ingested end to end. The highest-impact next step is a
 queue-decoupled receiver/writer pipeline; see
 [docs/scaling-ingestion.md](docs/scaling-ingestion.md).
 
-Histogram / exponential histogram / summary value tables (same shape as
-gauge/sum plus type-specific columns), TTL/retention policy, insert
-latency and error metrics plus spans around ClickHouse writes, and a CI
-workflow.
+Histogram / exponential histogram / summary value tables, exemplar
+storage, TTL/retention policy, write-latency metrics, and a CI workflow.

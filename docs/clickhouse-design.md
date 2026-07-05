@@ -30,12 +30,13 @@ UTC day with points has its row, even when one export batch straddles
 midnight.
 
 A time-window-only query (no name, so no hashes) prunes at the daily
-partition level and scans the matching days: the honest limit of a
-hash-leading sort key. If unscoped time-window scans across *all* series
-ever become a first-class pattern, the escape hatch is a projection (or
-separate table) ordered time-first. `TestHashScopedReadPrunesValueTable`
-pins both behaviours down with `EXPLAIN indexes = 1`: day-partition
-pruning for time-only reads, deep granule pruning for hash-scoped ones.
+partition level, assisted by a `TimeUnix` minmax skip index, and scans the
+matching days: the honest limit of a hash-leading sort key. If unscoped
+time-window scans across *all* series ever become a first-class pattern,
+the escape hatch is a projection (or separate table) ordered time-first.
+`TestHashScopedReadPrunesValueTable` pins both behaviours down with
+`EXPLAIN indexes = 1`: day-partition pruning for time-only reads, deep
+granule pruning for hash-scoped ones.
 
 ## Series Hash
 
@@ -47,8 +48,10 @@ the OpenTelemetry metrics data model treats as identifying for a stream:
 3. unit
 4. aggregation temporality and monotonicity (for sums)
 5. resource attributes
-6. scope name, version and attributes
-7. datapoint attributes
+6. resource schema URL
+7. scope name, version and attributes
+8. scope schema URL
+9. datapoint attributes
 
 `Description` is display metadata and deliberately excluded; service name
 is not a separate input (it is one of the resource attributes, though it
@@ -80,6 +83,7 @@ FROM otel_metrics_gauge AS g
 INNER JOIN series AS s ON g.MetricHash = s.MetricHash
 WHERE g.MetricHash IN (SELECT MetricHash FROM series)
   AND g.TimeUnix BETWEEN now() - INTERVAL 1 HOUR AND now()
+  AND bitAnd(g.Flags, 1) = 0
 ```
 
 Three parts matter:
@@ -94,6 +98,9 @@ Three parts matter:
 - The `IN` predicate hands the hashes to the value table's
   `(MetricHash, TimeUnix)` primary index; the join by itself would not
   prune the point scan.
+- The `Flags` filter keeps staleness/no-recorded-value markers out of raw
+  value calculations. The ingester rejects number points with no value
+  oneof, but the filter is still the right shape for defensive queries.
 
 ## Optional Dictionary Enrichment
 
@@ -191,6 +198,50 @@ JSON strings, indistinguishable from a string holding the same text,
 matching OTLP/JSON; non-finite doubles become the JSON strings
 `"NaN"`/`"Infinity"`/`"-Infinity"`.
 
+## Future Attribute Filtering
+
+This submission intentionally does not make arbitrary attribute filtering
+the primary access path. The optimized read shape starts from metric name
+and time, resolves `MetricHash` values through metadata, and uses those
+hashes to prune the value table. Filtering directly by resource, scope, or
+datapoint attributes would currently scan the matching metadata range and
+evaluate the `Map(String, String)` values there.
+
+If attribute-based discovery became a first-class read pattern, the next
+metadata-table improvements would be ClickHouse data skipping indexes over
+attribute maps. ClickHouse documents these as
+[data skipping indexes](https://clickhouse.com/docs/optimize/skipping-indexes);
+the Bloom-filter family can be applied to maps by indexing `mapKeys(...)`
+or `mapValues(...)`, and `Map` columns expose `keys`/`values` subcolumns
+for those functions
+([Map docs](https://clickhouse.com/docs/sql-reference/data-types/map)), for
+example:
+
+```sql
+ALTER TABLE otel_metrics_metadata
+    ADD INDEX idx_resource_attr_keys mapKeys(ResourceAttributes)
+    TYPE bloom_filter(0.01) GRANULARITY 4;
+
+ALTER TABLE otel_metrics_metadata
+    ADD INDEX idx_datapoint_attr_values mapValues(Attributes)
+    TYPE bloom_filter(0.01) GRANULARITY 4;
+```
+
+Those indexes would help queries such as "which series have this resource
+attribute key?" or "which series contain this canonical attribute value?"
+skip metadata granules that definitely cannot match. They are not
+secondary indexes: Bloom filters may produce false positives, and a match
+in one granule still requires reading and evaluating that granule. Every
+candidate predicate shape should be checked with `EXPLAIN indexes = 1`
+before keeping the index.
+
+For very common filters, materialized columns are still the simpler and
+stronger option: promote fields like `deployment.environment`,
+`k8s.namespace.name`, or `service.instance.id` out of the map and include
+them in the metadata sort key, a projection, or a separate lookup table.
+For broad arbitrary attribute search at much higher scale, a dedicated
+inverted metadata index table would be the larger follow-up.
+
 ## Behaviour Notes
 
 - **Insert batching is delegated to ClickHouse asynchronous inserts**,
@@ -206,8 +257,10 @@ matching OTLP/JSON; non-finite doubles become the JSON strings
   custom concurrency code, surfaces flush errors on the failing request,
   and keeps batch quality if the ingester scales horizontally. The
   trade-off is ingest latency: a waited insert can block up to the 1s
-  busy timeout per table (worst case ~3s for a request touching metadata +
-  gauge + sum), comfortably inside OTLP exporters' default 10s timeout.
+  busy timeout per table. Metadata is written first, then gauge and sum
+  point tables are written in parallel, so the worst case for a request
+  touching all three tables is roughly ~2s, comfortably inside OTLP
+  exporters' default 10s timeout.
 - Metadata is written with every request (deduplicated within a request by
   series hash and UTC day); the metadata table's `AggregatingMergeTree`
   collapses cross-request duplicates at merge time, which keeps
@@ -215,10 +268,14 @@ matching OTLP/JSON; non-finite doubles become the JSON strings
   this write amplification is cheap; an application-level seen-series
   cache that skips rewrites is the known optimization if cardinality ever
   grows, at the cost of `LastSeen` freshness.
-- Data points with timestamps further than `-timestampLeeway` (default
-  10m) from server time, and data points of unsupported metric types, are
+- Data points with invalid timestamps, no recorded numeric value, integer
+  values outside the exactly representable Float64 range, timestamps
+  further than `-timestampLeeway` from server time when that optional
+  guard is enabled, and data points of unsupported metric types are
   rejected and reported in the OTLP `PartialSuccess` response, logged, and
-  counted in the `otlp_metric_store.datapoints.dropped` metric.
+  counted in the `otlp_metric_store.datapoints.dropped` metric. The
+  default `-timestampLeeway=0` accepts delayed collector replay/backfill;
+  set a positive value when freshness is more important than backfill.
 - Storage failures return gRPC `Unavailable` so OTLP clients retry;
   retried requests can duplicate value-table points (at-least-once).
   The dedup fix rides on the queue-decoupled pipeline in
