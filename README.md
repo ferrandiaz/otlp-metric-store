@@ -16,11 +16,11 @@ storage](https://clickhouse.com/blog/building-an-observability-solution-with-cli
   **UTC day**, keyed by `MetricHash`.
 - **`otel_metrics_gauge` / `otel_metrics_sum`** — value tables storing only
   `(MetricHash, StartTimeUnix, TimeUnix, Value, Flags)`, partitioned by day
-  and sorted by `(MetricHash, TimeUnix)`.
+  and sorted by `(TimeUnix, MetricHash)`.
 
-The common read shape is: use metadata and a time window to find matching
-hashes, read point rows by `MetricHash` and time, then decorate the
-surviving points. The deep schema notes, series-hash contract, reference
+The layout optimizes the only mandatory query predicate — a time window —
+while keeping `MetricHash` as the compact reference back to metadata for
+decorated reads. The deep schema notes, series-hash contract, reference
 queries, dictionary-enrichment guidance, and ingestion caveats live in
 [docs/clickhouse-design.md](docs/clickhouse-design.md).
 

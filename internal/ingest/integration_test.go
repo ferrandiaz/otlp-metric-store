@@ -388,12 +388,10 @@ func TestMetadataDeduplicatesAcrossInserts(t *testing.T) {
 	}
 }
 
-// The expected query shape is time window + metric name: the name resolves
-// to hashes through the metadata table, and the hashes drive the value
-// table's (MetricHash, TimeUnix) primary index. Verify with EXPLAIN that
-// the hash-scoped read prunes far beyond what the time filter alone can
-// (daily partition pruning only).
-func TestHashScopedReadPrunesValueTable(t *testing.T) {
+// The assignment only guarantees a time-window filter. The value table's
+// primary key therefore leads with TimeUnix, and time-only reads must prune
+// inside a day instead of scanning every row in the matching partition.
+func TestTimeWindowReadPrunesValueTable(t *testing.T) {
 	store, _ := setupClickHouse(t)
 	ctx := context.Background()
 
@@ -443,35 +441,33 @@ func TestHashScopedReadPrunesValueTable(t *testing.T) {
 		t.Fatalf("expected %d points in the window, got %d", day1Points/12, count)
 	}
 
-	timeOnly := explainIndexes(t, store, "SELECT count() FROM otel_metrics_gauge WHERE "+timeWindow)
-	hashScoped := explainIndexes(t, store,
-		"SELECT count() FROM otel_metrics_gauge WHERE MetricHash IN (1000, 1001) AND "+timeWindow)
+	fullDay := explainIndexes(t, store, fmt.Sprintf(
+		"SELECT sum(Value) FROM otel_metrics_gauge WHERE TimeUnix >= fromUnixTimestamp64Nano(%d) AND TimeUnix < fromUnixTimestamp64Nano(%d)",
+		day1.UnixNano(), day2.UnixNano(),
+	))
+	twoHour := explainIndexes(t, store, "SELECT sum(Value) FROM otel_metrics_gauge WHERE "+timeWindow)
 
-	// Time-only: partition pruning must skip day 2 (selected granules stay
-	// below the two-day total), but within day 1 the hash-leading key
-	// cannot prune further.
-	if timeOnly.selected >= timeOnly.total {
-		t.Errorf("expected the time filter to prune the day-2 partition, selected %d/%d:\n%s",
-			timeOnly.selected, timeOnly.total, timeOnly.plan)
+	if !twoHour.primaryKeyUsesTimeUnix {
+		t.Errorf("expected the PrimaryKey index to use TimeUnix:\n%s", twoHour.plan)
 	}
-
-	// Hash-scoped: the primary index must be keyed by MetricHash and prune
-	// well beyond partition level (2 of 16 series ≈ 1/8 of day 1).
-	if !hashScoped.primaryKeyUsesMetricHash {
-		t.Errorf("expected the PrimaryKey index to use MetricHash:\n%s", hashScoped.plan)
+	if fullDay.selected >= fullDay.total {
+		t.Errorf("expected the full-day time filter to prune the day-2 partition, selected %d/%d:\n%s",
+			fullDay.selected, fullDay.total, fullDay.plan)
 	}
-	if hashScoped.selected*3 > timeOnly.selected {
-		t.Errorf("expected the hash-scoped read (%d granules) to prune far below the time-only read (%d granules):\n%s",
-			hashScoped.selected, timeOnly.selected, hashScoped.plan)
+	if twoHour.selected*2 >= fullDay.selected {
+		t.Errorf("expected the 2-hour time-only read (%d granules) to prune well below the full-day read (%d granules):\n%s",
+			twoHour.selected, fullDay.selected, twoHour.plan)
 	}
 }
 
 // explainResult summarizes an EXPLAIN indexes=1 plan: the granule
-// selectivity of the final index stage and whether the PrimaryKey section
-// lists MetricHash as a key.
+// selectivity of the final index stage and which columns the PrimaryKey
+// section lists as keys.
 type explainResult struct {
-	selected, total          int
+	selected                 int
+	total                    int
 	primaryKeyUsesMetricHash bool
+	primaryKeyUsesTimeUnix   bool
 	plan                     string
 }
 
@@ -499,11 +495,16 @@ func explainIndexes(t *testing.T, store *storage.ClickHouseMetricsStore, query s
 	inPrimaryKey := false
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
-		switch {
-		case line == "PrimaryKey":
+		if line == "PrimaryKey" {
 			inPrimaryKey = true
-		case inPrimaryKey && strings.Contains(line, "MetricHash"):
-			res.primaryKeyUsesMetricHash = true
+		}
+		if inPrimaryKey {
+			if strings.Contains(line, "MetricHash") {
+				res.primaryKeyUsesMetricHash = true
+			}
+			if strings.Contains(line, "TimeUnix") {
+				res.primaryKeyUsesTimeUnix = true
+			}
 		}
 		// Track granule stats across all index stages: the last line is
 		// the final selectivity, the max denominator the table-wide total.

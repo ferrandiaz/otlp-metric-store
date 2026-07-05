@@ -17,26 +17,24 @@ that metadata through `MetricHash`.
   `(SeenDate, MetricName, MetricHash)`.
 - **`otel_metrics_gauge` / `otel_metrics_sum`** — value tables storing only
   `(MetricHash, StartTimeUnix, TimeUnix, Value, Flags)`, partitioned by day
-  and sorted by `(MetricHash, TimeUnix)`.
+  and sorted by `(TimeUnix, MetricHash)`.
 
-The layout is built around the expected query shape: **a time window plus
-a metric name**, returning decorated data points. The metadata sorting key
-leads with `(SeenDate, MetricName)`, so "which series with this name
-existed in this window" is a primary-key prefix scan; the hashes it yields
-then drive the value tables' hash-leading primary index, reading each
-series' points as one contiguous indexed range. Per-day metadata rows are
-what keep that first lookup date-scoped, and the mapper guarantees every
-UTC day with points has its row, even when one export batch straddles
-midnight.
+The assignment guarantees one query predicate: **a time frame**. Other
+filters, including metric name, are optional. The value tables therefore
+lead their primary key with `TimeUnix`, so time-window-only reads prune
+within each daily partition instead of scanning the whole day. `MetricHash`
+is still the reference key into the metadata table, but it is secondary in
+the value-table order because it cannot be assumed present on every query.
+`TestTimeWindowReadPrunesValueTable` checks this with
+`EXPLAIN indexes = 1`.
 
-A time-window-only query (no name, so no hashes) prunes at the daily
-partition level, assisted by a `TimeUnix` minmax skip index, and scans the
-matching days: the honest limit of a hash-leading sort key. If unscoped
-time-window scans across *all* series ever become a first-class pattern,
-the escape hatch is a projection (or separate table) ordered time-first.
-`TestHashScopedReadPrunesValueTable` pins both behaviours down with
-`EXPLAIN indexes = 1`: day-partition pruning for time-only reads, deep
-granule pruning for hash-scoped ones.
+Decorated metric-name reads remain efficient enough for the expected
+lookup path: the metadata sorting key leads with `(SeenDate, MetricName)`,
+so "which series with this name existed in this window" is a primary-key
+prefix scan; the hashes it yields then filter the already time-pruned
+value rows. Per-day metadata rows keep that lookup date-scoped, and the
+mapper guarantees every UTC day with points has its row, even when one
+export batch straddles midnight.
 
 ## Series Hash
 
@@ -95,21 +93,22 @@ Three parts matter:
   join decorates each point exactly once. Joining the raw metadata table
   by hash alone would fan out for long-lived series;
   `TestDecoratedQueryAcrossDaysDoesNotFanOut` guards this.
-- The `IN` predicate hands the hashes to the value table's
-  `(MetricHash, TimeUnix)` primary index; the join by itself would not
-  prune the point scan.
+- The `TimeUnix` predicate drives the value table's `(TimeUnix,
+  MetricHash)` primary index. The `IN` predicate then limits the
+  time-pruned rows to the hashes found in metadata; the join by itself
+  would not push that filter into the point scan.
 - The `Flags` filter keeps staleness/no-recorded-value markers out of raw
   value calculations. The ingester rejects number points with no value
   oneof, but the filter is still the right shape for defensive queries.
 
 ## Optional Dictionary Enrichment
 
-A ClickHouse dictionary can speed up metadata lookup by `MetricHash`, but
-only after the value table has already been narrowed by hash and time. It
-should not replace the metadata-table lookup that finds matching hashes:
-`dictGet(...)` in a broad `WHERE` clause becomes per-row dictionary work
-while scanning candidate points, and it does not behave like an indexed
-table predicate.
+A ClickHouse dictionary can speed up decoration by `MetricHash`, but only
+after the value table has already been narrowed by time and, when present,
+hashes. It should not replace the metadata-table lookup that finds
+matching hashes: `dictGet(...)` in a broad `WHERE` clause becomes per-row
+dictionary work while scanning candidate points, and it does not behave
+like an indexed table predicate.
 
 If decorated reads need lower join overhead, start with a narrow
 dictionary of hot display/grouping fields rather than copying every
@@ -180,8 +179,8 @@ WHERE dictGet('metric_meta_by_hash', 'MetricName', MetricHash) = 'cpu.utilizatio
 ```
 
 That query asks ClickHouse to perform dictionary lookups while scanning
-the value table and loses the pruning behavior the hash-first layout is
-built around. Watch `system.dictionaries` for memory footprint before
+the value table's time window instead of using the metadata table to find
+hashes up front. Watch `system.dictionaries` for memory footprint before
 adding more attributes or switching layouts.
 
 ## Typed Attributes

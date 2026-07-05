@@ -60,12 +60,11 @@ SETTINGS index_granularity = 8192;
 // the time series points; everything descriptive lives in the metadata
 // table, reachable through MetricHash.
 //
-// ORDER BY (MetricHash, TimeUnix) keeps a series' points contiguous on
-// disk: the expected query shape is "time window + metric name", which
-// resolves hashes through the metadata table first and then reads each
-// series here as one indexed range (MetricHash IN (...) AND TimeUnix
-// BETWEEN ...). A time-only query — no name, no hashes — prunes at the
-// daily-partition level and scans the matching days.
+// ORDER BY (TimeUnix, MetricHash) optimizes for the only mandatory query
+// predicate in the assignment: a time window. MetricHash remains the
+// reference to the metadata lookup table and the secondary sort key, so
+// decorated reads still resolve hashes through metadata and apply them
+// after the time range has pruned the value table.
 func numberPointTableDDL(table string) string {
 	return fmt.Sprintf(`
 CREATE TABLE IF NOT EXISTS %s (
@@ -73,11 +72,10 @@ CREATE TABLE IF NOT EXISTS %s (
     StartTimeUnix DateTime64(9) CODEC(Delta, LZ4),
     TimeUnix DateTime64(9) CODEC(Delta, LZ4),
     Value Float64 CODEC(Gorilla, ZSTD(1)),
-    Flags UInt32 CODEC(LZ4),
-    INDEX idx_time TimeUnix TYPE minmax GRANULARITY 1
+    Flags UInt32 CODEC(LZ4)
 ) ENGINE = MergeTree()
 PARTITION BY toDate(TimeUnix)
-ORDER BY (MetricHash, TimeUnix)
+ORDER BY (TimeUnix, MetricHash)
 SETTINGS index_granularity = 8192;
 `, table)
 }
