@@ -104,7 +104,9 @@ func (s *ClickHouseMetricsStore) InsertBatch(ctx context.Context, batch WriteBat
 		}
 		table, ok := pointTables[metricType]
 		if !ok {
+			mu.Lock()
 			errs = append(errs, fmt.Errorf("no value table for metric type %q", metricType))
+			mu.Unlock()
 			continue
 		}
 		wg.Add(1)

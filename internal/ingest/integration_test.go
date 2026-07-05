@@ -140,7 +140,7 @@ func TestCreateTables(t *testing.T) {
 	}
 }
 
-// decoratedGaugeQuery is the canonical read documented in the README:
+// decoratedGaugeQuery is the canonical read documented in docs/clickhouse-design.md:
 // resolve series through the metadata table by (time window, metric name),
 // collapse the per-day rows with GROUP BY, then fetch and decorate the
 // points. The IN predicate is what lets the value table's (MetricHash,
@@ -161,6 +161,7 @@ FROM otel_metrics_gauge AS g
 INNER JOIN series AS s ON g.MetricHash = s.MetricHash
 WHERE g.MetricHash IN (SELECT MetricHash FROM series)
   AND g.TimeUnix BETWEEN fromUnixTimestamp64Nano($2) AND fromUnixTimestamp64Nano($3)
+  AND bitAnd(g.Flags, 1) = 0
 ORDER BY g.TimeUnix`
 
 type decoratedPoint struct {

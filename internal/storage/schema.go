@@ -3,8 +3,9 @@ package storage
 import "fmt"
 
 // The schema follows the design Dash0 described for their ClickHouse
-// metrics storage (see README for the reference): a per-day metadata
-// lookup table plus thin per-type value tables joined on a series hash.
+// metrics storage (see docs/clickhouse-design.md for the reference): a
+// per-day metadata lookup table plus thin per-type value tables joined on
+// a series hash.
 
 // pointTables maps each supported metric type to its value table.
 var pointTables = map[MetricType]string{
@@ -16,6 +17,9 @@ var pointTables = map[MetricType]string{
 // keyed by MetricHash (see internal/serieshash). AggregatingMergeTree
 // collapses repeated observations of the same (day, name, hash) at merge
 // time (min FirstSeen, max LastSeen, anyLast for descriptive columns).
+// anyLast columns are pure functions of the series hash except
+// MetricDescription, which is display text and deliberately excluded from
+// the hash.
 //
 // The sorting key leads with (SeenDate, MetricName) because that is the
 // read entry point: "which series with this name existed in this time
@@ -23,8 +27,8 @@ var pointTables = map[MetricType]string{
 // indexed lookup on the value tables. Per-day rows mean a hash matches one
 // metadata row per day it was alive, so readers must scope the metadata by
 // SeenDate and collapse with GROUP BY MetricHash (or FINAL) before joining
-// — never join the raw table by hash alone. See the README's canonical
-// query.
+// — never join the raw table by hash alone. See docs/clickhouse-design.md
+// for the canonical query.
 const createMetadataTableSQL = `
 CREATE TABLE IF NOT EXISTS otel_metrics_metadata (
     SeenDate Date CODEC(Delta, LZ4),
@@ -68,11 +72,12 @@ CREATE TABLE IF NOT EXISTS %s (
     MetricHash UInt64 CODEC(LZ4),
     StartTimeUnix DateTime64(9) CODEC(Delta, LZ4),
     TimeUnix DateTime64(9) CODEC(Delta, LZ4),
-    Value Float64 CODEC(LZ4),
-    Flags UInt32 CODEC(LZ4)
+    Value Float64 CODEC(Gorilla, ZSTD(1)),
+    Flags UInt32 CODEC(LZ4),
+    INDEX idx_time TimeUnix TYPE minmax GRANULARITY 1
 ) ENGINE = MergeTree()
 PARTITION BY toDate(TimeUnix)
 ORDER BY (MetricHash, TimeUnix)
-SETTINGS index_granularity = 8192, ttl_only_drop_parts = 1;
+SETTINGS index_granularity = 8192;
 `, table)
 }
