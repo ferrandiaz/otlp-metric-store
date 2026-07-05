@@ -72,6 +72,26 @@ Next — queue-decoupled pipeline:
   partition/offset boundaries are byte-identical when retried, so
   ClickHouse insert deduplication can drop them (effectively-once writes).
 
+## Ingress Protection
+
+The current server has two simple guards: gRPC's max receive message size
+limits the serialized request body, and `-maxInflightRequests` caps the
+number of export RPCs being processed at once. It does not implement
+tenant-aware rate limiting, adaptive load shedding, or application-level
+limits on mapped rows/datapoints per request.
+
+Those are the next hardening steps before operating this at high fan-in:
+
+- Add global and per-tenant/exporter rate limits, returning
+  `ResourceExhausted` when the receiver is overloaded.
+- Bound request expansion after decoding: max resource metrics, metrics,
+  datapoints, metadata rows, and estimated mapped batch bytes.
+- Emit counters for rate-limited and payload-rejected requests, separate
+  from per-datapoint validation rejections.
+- Move overload policy to the receiver stage in the queue-backed design,
+  so accepted requests are durably queued and rejected requests fail early
+  before allocating large mapped batches.
+
 ## Costs
 
 The trade-offs are higher end-to-end visibility latency (queue hop plus

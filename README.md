@@ -102,4 +102,5 @@ queue-decoupled receiver/writer pipeline; see
 [docs/scaling-ingestion.md](docs/scaling-ingestion.md).
 
 Histogram / exponential histogram / summary value tables, exemplar
-storage, TTL/retention policy, write-latency metrics, and a CI workflow.
+storage, TTL/retention policy, rate limiting and decoded-payload limits,
+write-latency metrics, and a CI workflow.
